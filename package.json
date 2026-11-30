@@ -4,13 +4,14 @@
   "private": true,
   "scripts": {
     "dev": "nest start --watch",
-    "build": "nest build",
+    "build": "prisma generate && nest build",
     "start": "node dist/main.js",
     "db:push": "prisma db push --skip-generate && tsx prisma/indexes.ts",
     "typecheck": "tsc --noEmit",
     "db:setup": "tsx prisma/setup.ts",
     "db:backup": "node --env-file-if-exists=.env scripts/backup.mjs",
-    "db:restore": "node --env-file-if-exists=.env scripts/restore.mjs"
+    "db:restore": "node --env-file-if-exists=.env scripts/restore.mjs",
+    "postinstall": "prisma generate"
   },
   "dependencies": {
     "@nestjs/common": "^11.2.11",
@@ -57,5 +58,11 @@
     "typescript": "^5.9.3",
     "webpack": "^5.106.2",
     "webpack-node-externals": "^3.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=20.19 <23"
   }
 }
