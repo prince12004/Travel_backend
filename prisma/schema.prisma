@@ -1,0 +1,1667 @@
+// Travel platform database. Table names follow the project brief (snake_case);
+// Prisma models stay PascalCase. Money is stored as integer rupees (Int) or
+// Fractional values (rates, percentages) are Float: MongoDB has no Float type in Prisma.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+/* ============================== Authentication ============================== */
+
+enum UserStatus {
+  ACTIVE
+  BLOCKED
+  PENDING
+}
+
+model User {
+  id             String     @id @default(uuid()) @map("_id")
+  email          String     @unique
+  mobile         String?
+  passwordHash   String     @map("password_hash")
+  status         UserStatus @default(ACTIVE)
+  emailVerified  Boolean    @default(false) @map("email_verified")
+  mobileVerified Boolean    @default(false) @map("mobile_verified")
+  lastLoginAt    DateTime?  @map("last_login_at")
+  createdAt      DateTime   @default(now()) @map("created_at")
+  updatedAt      DateTime   @updatedAt @map("updated_at")
+
+  profile       UserProfile?
+  roles         UserRole[]
+  refreshTokens RefreshToken[]
+  sessions      UserSession[]
+  otps          OtpVerification[]
+  agentProfile  AgentProfile?
+  vendorProfile VendorProfile?
+  bookings      Booking[]
+  leads         Lead[]          @relation("LeadCustomer")
+  assignedLeads LeadAssignment[]
+  notifications Notification[]
+  wallet        Wallet?
+  favourites    Favourite[]
+  customPackages CustomPackage[]
+  auditLogs     AuditLog[]
+
+  @@index([mobile])
+  @@map("users")
+}
+
+model UserProfile {
+  userId    String   @id @map("_id")
+  name      String
+  avatarUrl String?  @map("avatar_url")
+  city      String?
+  updatedAt DateTime @updatedAt @map("updated_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model Role {
+  id          String           @id @default(uuid()) @map("_id")
+  key         String           @unique // customer, agent, vendor, admin, booking_manager, ...
+  name        String
+  isStaff     Boolean          @default(false) @map("is_staff")
+  users       UserRole[]
+  permissions RolePermission[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id    String           @id @default(uuid()) @map("_id")
+  key   String           @unique // e.g. "bookings.read", "cms.write"
+  name  String
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+model UserRole {
+  id String @id @default(uuid()) @map("_id")
+  userId String @map("user_id")
+  roleId String @map("role_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId])
+  @@map("user_roles")
+}
+
+model RolePermission {
+  id String @id @default(uuid()) @map("_id")
+  roleId       String     @map("role_id")
+  permissionId String     @map("permission_id")
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @map("_id")
+  userId     String    @map("user_id")
+  tokenHash  String    @unique @map("token_hash")
+  family     String // rotation family; reuse of a revoked token revokes the family
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([family])
+  @@map("refresh_tokens")
+}
+
+model UserSession {
+  id        String   @id @default(uuid()) @map("_id")
+  userId    String   @map("user_id")
+  userAgent String?  @map("user_agent")
+  ip        String?
+  createdAt DateTime @default(now()) @map("created_at")
+  lastSeen  DateTime @default(now()) @map("last_seen")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("user_sessions")
+}
+
+enum OtpPurpose {
+  VERIFY_EMAIL
+  VERIFY_MOBILE
+  RESET_PASSWORD
+}
+
+model OtpVerification {
+  id         String     @id @default(uuid()) @map("_id")
+  userId     String     @map("user_id")
+  purpose    OtpPurpose
+  codeHash   String     @map("code_hash")
+  attempts   Int        @default(0)
+  expiresAt  DateTime   @map("expires_at")
+  consumedAt DateTime?  @map("consumed_at")
+  createdAt  DateTime   @default(now()) @map("created_at")
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@map("otp_verifications")
+}
+
+/* ================================== B2B ==================================== */
+
+enum KycStatus {
+  DRAFT
+  SUBMITTED
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  RESUBMISSION_REQUIRED
+}
+
+model AgentProfile {
+  userId          String    @id @map("_id")
+  agencyName      String    @map("agency_name")
+  ownerName       String    @map("owner_name")
+  address         String
+  pan             String?
+  gstin           String?
+  kycStatus       KycStatus @default(DRAFT) @map("kyc_status")
+  defaultMarginPc Float   @default(0) @map("default_margin_pc")
+  /// Shown on the agency's branded quotations.
+  logoUrl         String?   @map("logo_url")
+  suspended       Boolean   @default(false)
+  createdAt       DateTime  @default(now()) @map("created_at")
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  customers       AgentCustomer[]
+  quotations      AgentQuotation[]
+
+  @@map("agent_profiles")
+}
+
+model VendorType {
+  id      String          @id @default(uuid()) @map("_id")
+  key     String          @unique // hotel, villa, resort, transport
+  name    String
+  vendors VendorProfile[]
+
+  @@map("vendor_types")
+}
+
+model VendorProfile {
+  userId       String    @id @map("_id")
+  businessName String    @map("business_name")
+  vendorTypeId String    @map("vendor_type_id")
+  address      String
+  pan          String?
+  gstin        String?
+  /// Where payouts are sent. Locked once KYC is submitted; changes need re-verification.
+  bankAccountName   String? @map("bank_account_name")
+  bankAccountNumber String? @map("bank_account_number")
+  bankIfsc          String? @map("bank_ifsc")
+  kycStatus    KycStatus @default(DRAFT) @map("kyc_status")
+  suspended    Boolean   @default(false)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vendorType   VendorType @relation(fields: [vendorTypeId], references: [id])
+  properties   Property[]
+  vehicles     Vehicle[]
+  payouts      VendorPayout[]
+  reservations VendorReservation[]
+
+  @@map("vendor_profiles")
+}
+
+model KycSubmission {
+  id          String        @id @default(uuid()) @map("_id")
+  userId      String        @map("user_id")
+  kind        String // "agent" | "vendor"
+  status      KycStatus     @default(SUBMITTED)
+  reviewerId  String?       @map("reviewer_id")
+  reviewNote  String?       @map("review_note")
+  submittedAt DateTime      @default(now()) @map("submitted_at")
+  reviewedAt  DateTime?     @map("reviewed_at")
+  documents   KycDocument[]
+
+  @@index([userId])
+  @@index([status])
+  @@map("kyc_submissions")
+}
+
+model KycDocument {
+  id           String        @id @default(uuid()) @map("_id")
+  submissionId String        @map("submission_id")
+  docType      String        @map("doc_type") // pan, gst_certificate, address_proof, ...
+  storageKey   String        @map("storage_key") // private bucket key, never a public URL
+  mimeType     String        @map("mime_type")
+  sizeBytes    Int           @map("size_bytes")
+  uploadedAt   DateTime      @default(now()) @map("uploaded_at")
+  submission   KycSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@map("kyc_documents")
+}
+
+/* =============================== Geography ================================= */
+
+model Country {
+  id     String  @id @default(uuid()) @map("_id")
+  code   String  @unique // ISO 3166-1 alpha-2, or "EU" for multi-country
+  name   String
+  states State[]
+  cities City[]
+  destinations Destination[]
+
+  @@map("countries")
+}
+
+model State {
+  id        String  @id @default(uuid()) @map("_id")
+  countryId String  @map("country_id")
+  name      String
+  country   Country @relation(fields: [countryId], references: [id])
+  cities    City[]
+
+  @@unique([countryId, name])
+  @@map("states")
+}
+
+model City {
+  id         String     @id @default(uuid()) @map("_id")
+  countryId  String     @map("country_id")
+  stateId    String?    @map("state_id")
+  name       String
+  latitude   Float?
+  longitude  Float?
+  country    Country    @relation(fields: [countryId], references: [id])
+  state      State?     @relation(fields: [stateId], references: [id])
+  properties Property[]
+
+  @@unique([countryId, name])
+  @@map("cities")
+}
+
+enum Region {
+  INTERNATIONAL
+  DOMESTIC
+}
+
+enum PublishStatus {
+  DRAFT
+  PENDING_APPROVAL
+  PUBLISHED
+  REJECTED
+  ARCHIVED
+}
+
+model Destination {
+  id            String        @id @default(uuid()) @map("_id")
+  slug          String        @unique
+  name          String
+  region        Region
+  countryId     String        @map("country_id")
+  countryLabel  String        @map("country_label") // display text, e.g. "Multiple countries"
+  tagline       String
+  description   String
+  bestTime      String        @map("best_time")
+  idealDuration String        @map("ideal_duration")
+  highlights    String[]
+  image         String
+  gallery       String[]
+  startingPrice Int           @map("starting_price")
+  featured      Boolean       @default(false)
+  sortOrder     Int           @default(0) @map("sort_order")
+  latitude      Float
+  longitude     Float
+  status        PublishStatus @default(PUBLISHED)
+  seoId         String?       @map("seo_id")  // unique when set: partial index from prisma/indexes.ts
+  createdAt     DateTime      @default(now()) @map("created_at")
+  updatedAt     DateTime      @updatedAt @map("updated_at")
+  country       Country       @relation(fields: [countryId], references: [id])
+  seo           SeoMetadata?  @relation(fields: [seoId], references: [id])
+  packages      PackageDestination[]
+  properties    Property[]
+
+  @@index([region, status])
+  @@map("destinations")
+}
+
+/* ============================= Accommodation =============================== */
+
+enum PropertyType {
+  HOTEL
+  VILLA
+  RESORT
+}
+
+model Property {
+  id             String        @id @default(uuid()) @map("_id")
+  slug           String        @unique
+  type           PropertyType
+  name           String
+  vendorId       String?       @map("vendor_id")
+  destinationId  String        @map("destination_id")
+  cityId         String        @map("city_id")
+  address        String
+  latitude       Float
+  longitude      Float
+  starRating     Int?          @map("star_rating")
+  categoryId     String?       @map("category_id") // a stay-scope Category
+  bedrooms       Int?
+  bathrooms      Int?
+  maxGuests      Int?          @map("max_guests")
+  privatePool    Boolean?      @map("private_pool")
+  description    String
+  highlights     String[]
+  rating         Float       @default(0)
+  reviewCount    Int           @default(0) @map("review_count")
+  status         PublishStatus @default(PENDING_APPROVAL)
+  seoId          String?       @map("seo_id")  // unique when set: partial index from prisma/indexes.ts
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+  vendor         VendorProfile? @relation(fields: [vendorId], references: [userId])
+  destination    Destination   @relation(fields: [destinationId], references: [id])
+  city           City          @relation(fields: [cityId], references: [id])
+  seo            SeoMetadata?  @relation(fields: [seoId], references: [id])
+  images         PropertyImage[]
+  amenities      PropertyAmenity[]
+  rooms          Room[]
+  policy         PropertyPolicy?
+  reviews        Review[]
+
+  @@index([type, status])
+  @@index([destinationId])
+  @@map("properties")
+}
+
+model PropertyImage {
+  id         String   @id @default(uuid()) @map("_id")
+  propertyId String   @map("property_id")
+  url        String
+  alt        String   @default("")
+  sortOrder  Int      @default(0) @map("sort_order")
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@map("property_images")
+}
+
+model Amenity {
+  id         String            @id @default(uuid()) @map("_id")
+  name       String            @unique
+  properties PropertyAmenity[]
+
+  @@map("amenities")
+}
+
+model PropertyAmenity {
+  id String @id @default(uuid()) @map("_id")
+  propertyId String   @map("property_id")
+  amenityId  String   @map("amenity_id")
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  amenity    Amenity  @relation(fields: [amenityId], references: [id], onDelete: Cascade)
+
+  @@unique([propertyId, amenityId])
+  @@map("property_amenities")
+}
+
+model Room {
+  id            String          @id @default(uuid()) @map("_id")
+  propertyId    String          @map("property_id")
+  code          String // stable per-property id used in URLs, e.g. "deluxe"
+  name          String
+  description   String
+  maxAdults     Int             @map("max_adults")
+  maxChildren   Int             @map("max_children")
+  bed           String
+  sizeSqFt      Int             @map("size_sq_ft")
+  pricePerNight Int             @map("price_per_night")
+  inventory     Int // default rooms per night when no inventory row exists
+  features      String[]
+  active        Boolean         @default(true)
+  property      Property        @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  images        RoomImage[]
+  nightly       RoomInventory[]
+  seasonal      SeasonalPrice[]
+
+  @@unique([propertyId, code])
+  @@map("rooms")
+}
+
+model RoomImage {
+  id        String @id @default(uuid()) @map("_id")
+  roomId    String @map("room_id")
+  url       String
+  sortOrder Int    @default(0) @map("sort_order")
+  room      Room   @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@map("room_images")
+}
+
+/// One row per room type per night. `held` counts unexpired booking holds.
+model RoomInventory {
+  id String @id @default(uuid()) @map("_id")
+  roomId    String   @map("room_id")
+  date      DateTime
+  total     Int
+  booked    Int      @default(0)
+  held      Int      @default(0)
+  closed    Boolean  @default(false)
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, date])
+  @@map("room_inventory")
+}
+
+model SeasonalPrice {
+  id            String   @id @default(uuid()) @map("_id")
+  roomId        String   @map("room_id")
+  startDate     DateTime @map("start_date")
+  endDate       DateTime @map("end_date")
+  pricePerNight Int      @map("price_per_night")
+  label         String?
+  room          Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId, startDate, endDate])
+  @@map("seasonal_prices")
+}
+
+model PropertyPolicy {
+  propertyId   String   @id @map("_id")
+  checkIn      String   @map("check_in")
+  checkOut     String   @map("check_out")
+  cancellation String
+  children     String
+  pets         String
+  idProof      String   @map("id_proof")
+  property     Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@map("property_policies")
+}
+
+/// A customer's review of a stay or package they booked, written after the
+/// trip. Shown on the site once staff approve it; ratings are computed from
+/// approved reviews.
+model Review {
+  id         String    @id @default(uuid()) @map("_id")
+  propertyId String?   @map("property_id")
+  packageId  String?   @map("package_id")
+  bookingId  String?   @map("booking_id") // unique when set: partial index from prisma/indexes.ts
+  userId     String?   @map("user_id")
+  name       String
+  city       String
+  rating     Int
+  text       String
+  visitedOn  DateTime  @map("visited_on")
+  status     String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  moderationNote String? @map("moderation_note")
+  moderatedBy String?  @map("moderated_by")
+  moderatedAt DateTime? @map("moderated_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  property   Property?       @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  package    HolidayPackage? @relation(fields: [packageId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, status])
+  @@index([packageId, status])
+  @@index([status, createdAt])
+  @@index([userId])
+  @@map("reviews")
+}
+
+/* ================================ Vehicles ================================= */
+
+model VehicleCategory {
+  id       String    @id @default(uuid()) @map("_id")
+  key      String    @unique // sedan, suv, ertiga, innova, innova-crysta, tempo-traveller, luxury-coach
+  name     String
+  vehicles Vehicle[]
+
+  @@map("vehicle_categories")
+}
+
+model Vehicle {
+  id           String            @id @default(uuid()) @map("_id")
+  code         String            @unique // public id, e.g. "innova-crysta"
+  categoryId   String            @map("category_id")
+  vendorId     String?           @map("vendor_id")
+  name         String
+  examples     String
+  seats        Int
+  luggage      Int
+  features     String[]
+  status       PublishStatus     @default(PUBLISHED)
+  category     VehicleCategory   @relation(fields: [categoryId], references: [id])
+  vendor       VendorProfile?    @relation(fields: [vendorId], references: [userId])
+  images       VehicleImage[]
+  availability VehicleAvailability[]
+  pricing      VehiclePricing?
+
+  @@map("vehicles")
+}
+
+model VehicleImage {
+  id        String  @id @default(uuid()) @map("_id")
+  vehicleId String  @map("vehicle_id")
+  url       String
+  sortOrder Int     @default(0) @map("sort_order")
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@map("vehicle_images")
+}
+
+model VehicleAvailability {
+  id String @id @default(uuid()) @map("_id")
+  vehicleId String   @map("vehicle_id")
+  date      DateTime
+  total     Int
+  booked    Int      @default(0)
+  held      Int      @default(0)
+  vehicle   Vehicle  @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@unique([vehicleId, date])
+  @@map("vehicle_availability")
+}
+
+model VehiclePricing {
+  vehicleId             String  @id @map("_id")
+  perDay                Int     @map("per_day")
+  driverAllowancePerDay Int     @map("driver_allowance_per_day")
+  perKm                 Int     @map("per_km")
+  minKmPerDay           Int     @map("min_km_per_day")
+  vehicle               Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@map("vehicle_pricing")
+}
+
+/* ================================ Packages ================================= */
+
+model HolidayPackage {
+  id          String        @id @default(uuid()) @map("_id")
+  slug        String        @unique
+  title       String
+  destinationLabel String   @map("destination_label")
+  nights      Int
+  days        Int
+  categoryIds String[]      @map("category_ids") // package-scope Category ids (subcategories match their parent too)
+  highlights  String[]
+  description String
+  overview    String
+  image       String
+  activities  String[]
+  transport   String
+  stays       Json // [{ city, nights, hotel }]
+  faqs        Json // [{ question, answer }]
+  departureEveryDays Int    @default(7) @map("departure_every_days")
+  departurePhase     Int    @default(0) @map("departure_phase")
+  rating      Float?        // computed from approved reviews
+  reviewCount Int           @default(0) @map("review_count")
+  featured    Boolean       @default(false)
+  sortOrder   Int           @default(0) @map("sort_order")
+  status      PublishStatus @default(PUBLISHED)
+  seoId       String?       @map("seo_id")  // unique when set: partial index from prisma/indexes.ts
+  createdAt   DateTime      @default(now()) @map("created_at")
+  updatedAt   DateTime      @updatedAt @map("updated_at")
+  seo         SeoMetadata?  @relation(fields: [seoId], references: [id])
+  destinations PackageDestination[]
+  itinerary   PackageItinerary[]
+  inclusions  PackageInclusion[]
+  exclusions  PackageExclusion[]
+  images      PackageImage[]
+  prices      PackagePrice[]
+  reviews     Review[]
+
+  @@index([status])
+  @@map("holiday_packages")
+}
+
+model PackageDestination {
+  id String @id @default(uuid()) @map("_id")
+  packageId     String         @map("package_id")
+  destinationId String         @map("destination_id")
+  sortOrder     Int            @default(0) @map("sort_order")
+  package       HolidayPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  destination   Destination    @relation(fields: [destinationId], references: [id], onDelete: Cascade)
+
+  @@unique([packageId, destinationId])
+  @@map("package_destinations")
+}
+
+model PackageItinerary {
+  id        String         @id @default(uuid()) @map("_id")
+  packageId String         @map("package_id")
+  day       Int
+  title     String
+  details   String
+  meals     String?
+  package   HolidayPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+
+  @@unique([packageId, day])
+  @@map("package_itineraries")
+}
+
+model PackageInclusion {
+  id        String         @id @default(uuid()) @map("_id")
+  packageId String         @map("package_id")
+  text      String
+  sortOrder Int            @default(0) @map("sort_order")
+  package   HolidayPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+
+  @@map("package_inclusions")
+}
+
+model PackageExclusion {
+  id        String         @id @default(uuid()) @map("_id")
+  packageId String         @map("package_id")
+  text      String
+  sortOrder Int            @default(0) @map("sort_order")
+  package   HolidayPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+
+  @@map("package_exclusions")
+}
+
+model PackageImage {
+  id        String         @id @default(uuid()) @map("_id")
+  packageId String         @map("package_id")
+  url       String
+  alt       String         @default("")
+  sortOrder Int            @default(0) @map("sort_order")
+  package   HolidayPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+
+  @@map("package_images")
+}
+
+/// Per-person price, optionally limited to a season. The base row has no dates.
+model PackagePrice {
+  id           String         @id @default(uuid()) @map("_id")
+  packageId    String         @map("package_id")
+  label        String         @default("Standard")
+  b2cPerPerson Int            @map("b2c_per_person")
+  b2bPerPerson Int?           @map("b2b_per_person")
+  startDate    DateTime?      @map("start_date")
+  endDate      DateTime?      @map("end_date")
+  package      HolidayPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+
+  @@index([packageId])
+  @@map("package_prices")
+}
+
+/* ============================ Custom packages ============================== */
+
+model CustomPackage {
+  id           String   @id @default(uuid()) @map("_id")
+  userId       String?  @map("user_id")
+  /// The builder's full draft, so a saved package reopens exactly as it was left.
+  draft        Json?
+  destinations String[]
+  startDate    DateTime? @map("start_date")
+  endDate      DateTime? @map("end_date")
+  adults       Int
+  children     Int
+  pickup       String
+  drop         String
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+  user         User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  stays        CustomPackageStay[]
+  vehicles     CustomPackageVehicle[]
+  services     CustomPackageService[]
+  snapshots    CustomPackagePricingSnapshot[]
+
+  @@map("custom_packages")
+}
+
+model CustomPackageStay {
+  id              String        @id @default(uuid()) @map("_id")
+  customPackageId String        @map("custom_package_id")
+  propertySlug    String        @map("property_slug")
+  roomCode        String        @map("room_code")
+  rooms           Int
+  nights          Int
+  customPackage   CustomPackage @relation(fields: [customPackageId], references: [id], onDelete: Cascade)
+
+  @@map("custom_package_stays")
+}
+
+model CustomPackageVehicle {
+  id              String        @id @default(uuid()) @map("_id")
+  customPackageId String        @map("custom_package_id")
+  vehicleCode     String        @map("vehicle_code")
+  customPackage   CustomPackage @relation(fields: [customPackageId], references: [id], onDelete: Cascade)
+
+  @@map("custom_package_vehicles")
+}
+
+model CustomPackageService {
+  id              String        @id @default(uuid()) @map("_id")
+  customPackageId String        @map("custom_package_id")
+  serviceCode     String        @map("service_code")
+  quantity        Int
+  customPackage   CustomPackage @relation(fields: [customPackageId], references: [id], onDelete: Cascade)
+
+  @@map("custom_package_services")
+}
+
+model CustomPackagePricingSnapshot {
+  id              String        @id @default(uuid()) @map("_id")
+  customPackageId String        @map("custom_package_id")
+  breakdown       Json
+  total           Int
+  createdAt       DateTime      @default(now()) @map("created_at")
+  customPackage   CustomPackage @relation(fields: [customPackageId], references: [id], onDelete: Cascade)
+
+  @@map("custom_package_pricing_snapshots")
+}
+
+model AddOnService {
+  id          String  @id @default(uuid()) @map("_id")
+  code        String  @unique
+  name        String
+  description String
+  unit        String // per-trip | per-day | per-person | per-person-per-day
+  amount      Int
+  active      Boolean @default(true)
+
+  @@map("add_on_services")
+}
+
+/* ================================ Bookings ================================= */
+
+enum BookingCategory {
+  FLIGHT
+  HOTEL
+  VILLA
+  RESORT
+  PACKAGE
+  CUSTOM_PACKAGE
+  VEHICLE
+}
+
+enum BookingStatus {
+  DRAFT
+  PENDING_PAYMENT
+  PAYMENT_FAILED
+  PAID
+  SUPPLIER_PENDING
+  CONFIRMED
+  CANCELLED
+  REFUND_PENDING
+  REFUNDED
+}
+
+enum Channel {
+  B2C
+  B2B
+}
+
+model Booking {
+  id            String          @id @default(uuid()) @map("_id")
+  reference     String          @unique
+  userId        String?         @map("user_id")
+  agentId       String?         @map("agent_id")
+  channel       Channel         @default(B2C)
+  category      BookingCategory
+  status        BookingStatus   @default(PENDING_PAYMENT)
+  title         String
+  subtitle      String
+  image         String?
+  travelStart   DateTime?       @map("travel_start")
+  travelEnd     DateTime?       @map("travel_end")
+  contactName   String          @map("contact_name")
+  contactEmail  String          @map("contact_email")
+  contactMobile String          @map("contact_mobile")
+  /// Server-calculated price at booking time. Never recalculated afterwards.
+  priceSnapshot Json            @map("price_snapshot")
+  totalAmount   Int             @map("total_amount")
+  /// Destinations this booking is for, used by reports.
+  destinationSlugs String[]     @default([]) @map("destination_slugs")
+  currency      String          @default("INR")
+  /// Inventory is held until this time; unpaid bookings are released after it.
+  holdExpiresAt DateTime?       @map("hold_expires_at")
+  /// Room-nights held for this booking: [{ roomId, date, rooms }] (database room ids).
+  holds         Json?
+  internalNotes String?         @map("internal_notes")
+  createdAt     DateTime        @default(now()) @map("created_at")
+  updatedAt     DateTime        @updatedAt @map("updated_at")
+  user          User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+  items         BookingItem[]
+  travellers    BookingTraveller[]
+  history       BookingStatusHistory[]
+  documents     BookingDocument[]
+  cancellations BookingCancellation[]
+  payments      Payment[]
+  invoices      Invoice[]
+  commissions   CommissionTransaction[]
+  reservations  VendorReservation[]
+
+  @@index([userId])
+  @@index([contactEmail])
+  @@index([status, holdExpiresAt])
+  @@index([createdAt])
+  @@map("bookings")
+}
+
+model BookingItem {
+  id        String  @id @default(uuid()) @map("_id")
+  bookingId String  @map("booking_id")
+  kind      String // stay | package | flight | vehicle | service
+  ref       String // inventory reference used to hold/release, e.g. room id + dates
+  label     String
+  detail    String
+  amount    Int     @default(0)
+  meta      Json?
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId])
+  @@map("booking_items")
+}
+
+model BookingTraveller {
+  id          String    @id @default(uuid()) @map("_id")
+  bookingId   String    @map("booking_id")
+  title       String
+  firstName   String    @map("first_name")
+  lastName    String    @map("last_name")
+  type        String // adult | child | infant
+  dateOfBirth DateTime? @map("date_of_birth")
+  booking     Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@map("booking_travellers")
+}
+
+model BookingStatusHistory {
+  id        String        @id @default(uuid()) @map("_id")
+  bookingId String        @map("booking_id")
+  status    BookingStatus
+  note      String
+  actorId   String?       @map("actor_id")
+  createdAt DateTime      @default(now()) @map("created_at")
+  booking   Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId])
+  @@map("booking_status_history")
+}
+
+model BookingDocument {
+  id         String   @id @default(uuid()) @map("_id")
+  bookingId  String   @map("booking_id")
+  kind       String // invoice | voucher | ticket
+  storageKey String   @map("storage_key")
+  createdAt  DateTime @default(now()) @map("created_at")
+  booking    Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@map("booking_documents")
+}
+
+model BookingCancellation {
+  id           String    @id @default(uuid()) @map("_id")
+  bookingId    String    @map("booking_id")
+  requestedBy  String?   @map("requested_by")
+  reason       String?
+  charge       Int       @default(0)
+  refundAmount Int       @default(0) @map("refund_amount")
+  status       String    @default("REQUESTED") // REQUESTED | APPROVED | REJECTED
+  createdAt    DateTime  @default(now()) @map("created_at")
+  resolvedAt   DateTime? @map("resolved_at")
+  booking      Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@map("booking_cancellations")
+}
+
+/* =============================== Marketplace =============================== */
+
+model MarketplaceListing {
+  id         String   @id @default(uuid()) @map("_id")
+  kind       String // property | vehicle | package
+  refId      String   @map("ref_id")
+  b2bPrice   Int      @map("b2b_price")
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@unique([kind, refId])
+  @@map("marketplace_listings")
+}
+
+model AgentCustomer {
+  id        String       @id @default(uuid()) @map("_id")
+  agentId   String       @map("agent_id")
+  name      String
+  email     String?
+  mobile    String
+  createdAt DateTime     @default(now()) @map("created_at")
+  agent     AgentProfile @relation(fields: [agentId], references: [userId], onDelete: Cascade)
+  quotations AgentQuotation[]
+
+  @@index([agentId])
+  @@map("agent_customers")
+}
+
+model AgentQuotation {
+  id          String         @id @default(uuid()) @map("_id")
+  reference   String         @unique
+  agentId     String         @map("agent_id")
+  customerId  String         @map("customer_id")
+  marginPc    Float        @map("margin_pc")
+  netAmount   Int            @map("net_amount") // supplier/B2B cost, never shown to the end customer
+  sellAmount  Int            @map("sell_amount")
+  status      String         @default("DRAFT") // DRAFT | SENT | ACCEPTED | DECLINED | BOOKED
+  validUntil  DateTime       @map("valid_until")
+  /// Shown to the customer on the quotation.
+  notes       String?
+  /// Booking made from this quotation, once the customer accepts.
+  bookingReference String?   @map("booking_reference")
+  createdAt   DateTime       @default(now()) @map("created_at")
+  agent       AgentProfile   @relation(fields: [agentId], references: [userId], onDelete: Cascade)
+  customer    AgentCustomer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  items       QuotationItem[]
+
+  @@map("agent_quotations")
+}
+
+model QuotationItem {
+  id          String         @id @default(uuid()) @map("_id")
+  quotationId String         @map("quotation_id")
+  listingId   String         @map("listing_id")
+  kind        String         @default("package") // package | stay
+  label       String
+  detail      String?
+  netAmount   Int            @map("net_amount")
+  sellAmount  Int            @map("sell_amount")
+  /// The priced request (same shape as a booking quote), so the item can be booked as quoted.
+  quote       Json?
+  quotation   AgentQuotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+
+  @@map("quotation_items")
+}
+
+model VendorReservation {
+  id        String        @id @default(uuid()) @map("_id")
+  vendorId  String        @map("vendor_id")
+  bookingId String        @map("booking_id")
+  status    String        @default("REQUESTED") // REQUESTED | ACCEPTED | DECLINED | COMPLETED
+  /// Set when staff assigned this vendor to the booking (e.g. a local partner for a package).
+  assignedBy String?      @map("assigned_by")
+  note      String?       // instructions from staff
+  createdAt DateTime      @default(now()) @map("created_at")
+  vendor    VendorProfile @relation(fields: [vendorId], references: [userId], onDelete: Cascade)
+  booking   Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([vendorId])
+  @@map("vendor_reservations")
+}
+
+/* ================================= Finance ================================= */
+
+enum PaymentStatus {
+  CREATED
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+}
+
+model Payment {
+  id                String        @id @default(uuid()) @map("_id")
+  bookingId         String        @map("booking_id")
+  provider          String // razorpay | payu | stripe | wallet
+  providerOrderId   String        @unique @map("provider_order_id")
+  providerPaymentId String?       @map("provider_payment_id")  // unique when set: partial index from prisma/indexes.ts
+  amount            Int
+  currency          String        @default("INR")
+  status            PaymentStatus @default(CREATED)
+  failureReason     String?       @map("failure_reason")
+  createdAt         DateTime      @default(now()) @map("created_at")
+  updatedAt         DateTime      @updatedAt @map("updated_at")
+  booking           Booking       @relation(fields: [bookingId], references: [id])
+  refunds           Refund[]
+
+  @@index([bookingId])
+  @@map("payments")
+}
+
+/// Every gateway webhook, stored before processing. `eventId` makes duplicates a no-op.
+model PaymentWebhook {
+  id          String    @id @default(uuid()) @map("_id")
+  provider    String
+  eventId     String    @map("event_id")
+  eventType   String    @map("event_type")
+  payload     Json
+  signatureOk Boolean   @map("signature_ok")
+  processedAt DateTime? @map("processed_at")
+  error       String?
+  receivedAt  DateTime  @default(now()) @map("received_at")
+
+  @@unique([provider, eventId])
+  @@map("payment_webhooks")
+}
+
+model Refund {
+  id               String   @id @default(uuid()) @map("_id")
+  paymentId        String   @map("payment_id")
+  providerRefundId String?  @map("provider_refund_id")  // unique when set: partial index from prisma/indexes.ts
+  amount           Int
+  status           String   @default("PENDING") // PENDING | PROCESSED | FAILED
+  createdAt        DateTime @default(now()) @map("created_at")
+  payment          Payment  @relation(fields: [paymentId], references: [id])
+
+  @@map("refunds")
+}
+
+model Wallet {
+  id        String              @id @default(uuid()) @map("_id")
+  userId    String              @unique @map("user_id")
+  /// Cached sum of the ledger. Only ever changed in the same transaction as a ledger row.
+  balance   Int                 @default(0)
+  currency  String              @default("INR")
+  user      User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  entries   WalletTransaction[]
+  topUps    WalletTopUp[]
+
+  @@map("wallets")
+}
+
+model WalletTransaction {
+  id           String   @id @default(uuid()) @map("_id")
+  walletId     String   @map("wallet_id")
+  kind         String // CREDIT | DEBIT
+  reason       String // TOP_UP | BOOKING | REFUND | COMMISSION | WITHDRAWAL | ADJUSTMENT
+  amount       Int // always positive; `kind` gives the direction
+  balanceAfter Int      @map("balance_after")
+  reference    String? // booking reference, payment id, ...
+  idempotencyKey String? @map("idempotency_key")  // unique when set: partial index from prisma/indexes.ts
+  createdAt    DateTime @default(now()) @map("created_at")
+  wallet       Wallet   @relation(fields: [walletId], references: [id])
+
+  @@index([walletId, createdAt])
+  @@map("wallet_transactions")
+}
+
+/// An agent's request to add money paid by bank transfer. Finance checks the
+/// transfer and approves it, which credits the wallet.
+model WalletTopUp {
+  id         String    @id @default(uuid()) @map("_id")
+  walletId   String    @map("wallet_id")
+  amount     Int
+  utr        String // bank transfer reference
+  paidOn     DateTime  @map("paid_on")
+  status     String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  note       String?
+  reviewerId String?   @map("reviewer_id")
+  reviewedAt DateTime? @map("reviewed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  wallet     Wallet    @relation(fields: [walletId], references: [id])
+
+  @@unique([walletId, utr])
+  @@index([status, createdAt])
+  @@map("wallet_top_ups")
+}
+
+model CommissionRule {
+  id         String   @id @default(uuid()) @map("_id")
+  scope      String // GLOBAL | CATEGORY | LISTING
+  category   String? // hotel, villa, resort, package, vehicle, flight
+  listingRef String?  @map("listing_ref")
+  /// Overrides for a specific agent or vendor (scope = PARTY).
+  partyId    String?  @map("party_id")
+  party      String // PLATFORM | AGENT | VENDOR
+  percent    Float
+  flatAmount Int      @default(0) @map("flat_amount")
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([scope, category])
+  @@map("commission_rules")
+}
+
+model CommissionTransaction {
+  id        String   @id @default(uuid()) @map("_id")
+  bookingId String   @map("booking_id")
+  party     String // PLATFORM | AGENT | VENDOR
+  partyId   String?  @map("party_id")
+  amount    Int
+  ruleId    String?  @map("rule_id")
+  settled   Boolean  @default(false)
+  payoutId  String?  @map("payout_id") // the vendor payout these earnings are in
+  createdAt DateTime @default(now()) @map("created_at")
+  booking   Booking  @relation(fields: [bookingId], references: [id])
+
+  @@index([party, partyId])
+  @@map("commission_transactions")
+}
+
+/// Money owed to a vendor. A vendor's withdrawal request starts as REQUESTED;
+/// staff approve it (PENDING, awaiting the bank transfer) or reject it
+/// (REJECTED, earnings released). PAID once the transfer's UTR is recorded.
+model VendorPayout {
+  id          String        @id @default(uuid()) @map("_id")
+  vendorId    String        @map("vendor_id")
+  amount      Int
+  status      String        @default("PENDING") // REQUESTED | PENDING | PAID | REJECTED | FAILED
+  periodStart DateTime      @map("period_start")
+  periodEnd   DateTime      @map("period_end")
+  utr         String?
+  requestNote String?       @map("request_note")
+  decisionNote String?      @map("decision_note")
+  decidedBy   String?       @map("decided_by")
+  decidedAt   DateTime?     @map("decided_at")
+  paidAt      DateTime?     @map("paid_at")
+  createdAt   DateTime      @default(now()) @map("created_at")
+  vendor      VendorProfile @relation(fields: [vendorId], references: [userId])
+
+  @@map("vendor_payouts")
+}
+
+/// Help requests from customers, vendors and agents, answered from Admin → Support.
+model SupportTicket {
+  id            String    @id @default(uuid()) @map("_id")
+  reference     String    @unique
+  requesterId   String    @map("requester_id")
+  requesterRole String    @map("requester_role") // customer | vendor | agent
+  subject       String
+  category      String    // booking | payment | listing | payout | account | other
+  bookingReference String? @map("booking_reference")
+  status        String    @default("OPEN") // OPEN | AWAITING_REPLY | RESOLVED | CLOSED
+  priority      String    @default("NORMAL") // LOW | NORMAL | HIGH
+  assigneeId    String?   @map("assignee_id")
+  lastMessageAt DateTime  @default(now()) @map("last_message_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+  messages      TicketMessage[]
+
+  @@index([requesterId, lastMessageAt])
+  @@index([status, lastMessageAt])
+  @@map("support_tickets")
+}
+
+model TicketMessage {
+  id        String        @id @default(uuid()) @map("_id")
+  ticketId  String        @map("ticket_id")
+  authorId  String        @map("author_id")
+  fromStaff Boolean       @default(false) @map("from_staff")
+  internal  Boolean       @default(false) // staff-only note
+  body      String
+  createdAt DateTime      @default(now()) @map("created_at")
+  ticket    SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_messages")
+}
+
+model Invoice {
+  id         String   @id @default(uuid()) @map("_id")
+  number     String   @unique
+  bookingId  String   @map("booking_id")
+  kind       String // PROFORMA | TAX
+  amount     Int
+  issuedAt   DateTime @default(now()) @map("issued_at")
+  storageKey String?  @map("storage_key")
+  booking    Booking  @relation(fields: [bookingId], references: [id])
+
+  @@map("invoices")
+}
+
+/* =================================== CRM =================================== */
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  QUOTED
+  CONVERTED
+  LOST
+}
+
+model Lead {
+  id         String     @id @default(uuid()) @map("_id")
+  reference  String     @unique
+  type       String // general | holiday-package | custom-package | group-tour | visa | forex | travel-insurance | callback | chat
+  status     LeadStatus @default(NEW)
+  name       String
+  mobile     String
+  email      String?
+  topic      String?
+  message    String?
+  details    Json?
+  source     String
+  customerId String?    @map("customer_id")
+  /// Current owner; mirrors the latest lead_assignments row so lists can filter on it.
+  assigneeId String?    @map("assignee_id")
+  createdAt  DateTime   @default(now()) @map("created_at")
+  updatedAt  DateTime   @updatedAt @map("updated_at")
+  customer   User?      @relation("LeadCustomer", fields: [customerId], references: [id], onDelete: SetNull)
+  assignments LeadAssignment[]
+  notes      LeadNote[]
+  followUps  FollowUpActivity[]
+  conversations Conversation[] // at most one; see Conversation.leadId
+
+  @@index([status, createdAt])
+  @@index([email])
+  @@index([mobile])
+  @@index([assigneeId])
+  @@map("leads")
+}
+
+model Conversation {
+  id         String        @id @default(uuid()) @map("_id")
+  leadId     String?       @map("lead_id")  // unique when set: partial index from prisma/indexes.ts
+  visitorKey String        @map("visitor_key")
+  assigneeId String?       @map("assignee_id")
+  status     String        @default("BOT") // BOT | WAITING | ASSIGNED | CLOSED
+  createdAt  DateTime      @default(now()) @map("created_at")
+  lead       Lead?         @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  messages   ChatMessage[]
+
+  @@index([visitorKey])
+  @@map("conversations")
+}
+
+model ChatMessage {
+  id             String       @id @default(uuid()) @map("_id")
+  conversationId String       @map("conversation_id")
+  sender         String // visitor | bot | staff
+  staffId        String?      @map("staff_id")
+  body           String
+  createdAt      DateTime     @default(now()) @map("created_at")
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("chat_messages")
+}
+
+model LeadAssignment {
+  id         String   @id @default(uuid()) @map("_id")
+  leadId     String   @map("lead_id")
+  staffId    String   @map("staff_id")
+  assignedAt DateTime @default(now()) @map("assigned_at")
+  lead       Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  staff      User     @relation(fields: [staffId], references: [id])
+
+  @@index([staffId])
+  @@map("lead_assignments")
+}
+
+model LeadNote {
+  id        String   @id @default(uuid()) @map("_id")
+  leadId    String   @map("lead_id")
+  authorId  String   @map("author_id")
+  body      String
+  createdAt DateTime @default(now()) @map("created_at")
+  lead      Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@map("lead_notes")
+}
+
+model FollowUpActivity {
+  id        String    @id @default(uuid()) @map("_id")
+  leadId    String    @map("lead_id")
+  dueAt     DateTime  @map("due_at")
+  channel   String // call | email | whatsapp | meeting
+  note      String?
+  doneAt    DateTime? @map("done_at")
+  remindedAt DateTime? @map("reminded_at")
+  ownerId   String?   @map("owner_id")
+  lead      Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@index([dueAt])
+  @@map("follow_up_activities")
+}
+
+
+/* =================================== CMS =================================== */
+
+model SeoMetadata {
+  id          String          @id @default(uuid()) @map("_id")
+  title       String?
+  description String?
+  image       String?
+  canonical   String?
+  noindex     Boolean         @default(false)
+  nofollow    Boolean         @default(false)
+  keywords    String[]        @default([])
+  /// Extra JSON-LD added to the page (validated JSON).
+  structuredData String?      @map("structured_data")
+  // Lists rather than one-to-one, so seoId needn't be @unique (see indexes.ts). Each row is used by one record.
+  destinations Destination[]
+  properties   Property[]
+  packages     HolidayPackage[]
+  pages        Page[]
+  blogs        Blog[]
+  categories   Category[]
+
+  @@map("seo_metadata")
+}
+
+model Page {
+  id        String        @id @default(uuid()) @map("_id")
+  slug      String        @unique
+  title     String
+  summary   String
+  sections  Json // [{ heading?, paragraphs: string[] }]
+  status    PublishStatus @default(PUBLISHED)
+  seoId     String?       @map("seo_id")  // unique when set: partial index from prisma/indexes.ts
+  updatedAt DateTime      @updatedAt @map("updated_at")
+  seo       SeoMetadata?  @relation(fields: [seoId], references: [id])
+
+  @@map("pages")
+}
+
+model Banner {
+  id        String   @id @default(uuid()) @map("_id")
+  placement String // e.g. "home.hero"
+  heading   String
+  subtitle  String?
+  image     String
+  ctaText   String?  @map("cta_text")
+  ctaHref   String?  @map("cta_href")
+  active    Boolean  @default(true)
+  sortOrder Int      @default(0) @map("sort_order")
+
+  @@map("banners")
+}
+
+/// Ordered, toggleable homepage sections; `content` holds each section's editable copy.
+model HomepageSection {
+  id        String  @id @default(uuid()) @map("_id")
+  key       String  @unique // hero, trust, offers, destinations, packages, international, domestic, why, blog, testimonials, newsletter
+  title     String
+  enabled   Boolean @default(true)
+  sortOrder Int     @default(0) @map("sort_order")
+  content   Json
+
+  @@map("homepage_sections")
+}
+
+model Offer {
+  id            String   @id @default(uuid()) @map("_id")
+  slug          String   @unique
+  title         String
+  description   String
+  category      String
+  badge         String
+  image         String
+  startingPrice Int      @map("starting_price")
+  priceUnit     String   @map("price_unit")
+  code          String?
+  validUntil    DateTime @map("valid_until")
+  terms         String[]
+  href          String
+  searchTab     String   @default("holidays") @map("search_tab")
+  active        Boolean  @default(true)
+  sortOrder     Int      @default(0) @map("sort_order")
+
+  @@map("offers")
+}
+
+/// Admin-managed categories and subcategories (one level) for holiday packages
+/// ("package") and stays ("stay"). Used by the site's filters, menus and
+/// category pages.
+model Category {
+  id          String       @id @default(uuid()) @map("_id")
+  scope       String       // package | stay
+  parentId    String?      @map("parent_id") // set on a subcategory
+  name        String
+  slug        String
+  description String?
+  image       String?
+  sortOrder   Int          @default(0) @map("sort_order")
+  active      Boolean      @default(true)
+  seoId       String?      @map("seo_id")  // unique when set: partial index from prisma/indexes.ts
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+  seo         SeoMetadata? @relation(fields: [seoId], references: [id])
+
+  @@unique([scope, slug])
+  @@index([scope, active, sortOrder])
+  @@map("categories")
+}
+
+/// Discount codes created in Admin → Coupons. Checked and applied by the server
+/// when a booking is created; the discount is a line in the booking's price.
+model Coupon {
+  id           String   @id @default(uuid()) @map("_id")
+  code         String   @unique // upper case
+  description  String
+  type         String   // PERCENT | FIXED
+  value        Int      // percent (1-100) or rupees
+  maxDiscount  Int?     @map("max_discount") // cap for PERCENT, rupees
+  minOrder     Int      @default(0) @map("min_order") // pre-tax amount, rupees
+  usageLimit   Int?     @map("usage_limit") // total uses; empty = unlimited
+  perUserLimit Int?     @map("per_user_limit") // uses per customer email; empty = unlimited
+  startsAt     DateTime? @map("starts_at")
+  expiresAt    DateTime? @map("expires_at") // last valid day (inclusive)
+  categories   String[] // booking categories it applies to (hotel, villa, resort, package, custom-package, vehicle); empty = all
+  vendorId     String?  @map("vendor_id") // only bookings that include this vendor's stays or vehicles
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+  redemptions  CouponRedemption[]
+
+  @@map("coupons")
+}
+
+/// One use of a coupon by a booking. RESERVED while the booking awaits payment
+/// (counts for 30 minutes), USED once paid, RELEASED if it's cancelled.
+model CouponRedemption {
+  id        String   @id @default(uuid()) @map("_id")
+  couponId  String   @map("coupon_id")
+  bookingId String   @unique @map("booking_id")
+  email     String
+  amount    Int
+  status    String   @default("RESERVED")
+  createdAt DateTime @default(now()) @map("created_at")
+  coupon    Coupon   @relation(fields: [couponId], references: [id], onDelete: Restrict)
+
+  @@index([couponId, status])
+  @@index([couponId, email])
+  @@map("coupon_redemptions")
+}
+
+model BlogCategory {
+  id          String @id @default(uuid()) @map("_id")
+  slug        String @unique
+  name        String
+  description String
+  blogs       Blog[]
+
+  @@map("blog_categories")
+}
+
+model Blog {
+  id          String        @id @default(uuid()) @map("_id")
+  slug        String        @unique
+  categoryId  String        @map("category_id")
+  title       String
+  excerpt     String
+  image       String
+  readingTime String        @map("reading_time")
+  author      String
+  body        Json // [{ heading?, paragraphs: string[] }]
+  relatedDestinationSlugs String[] @map("related_destination_slugs")
+  status      PublishStatus @default(PUBLISHED)
+  publishedAt DateTime      @map("published_at")
+  seoId       String?       @map("seo_id")  // unique when set: partial index from prisma/indexes.ts
+  category    BlogCategory  @relation(fields: [categoryId], references: [id])
+  seo         SeoMetadata?  @relation(fields: [seoId], references: [id])
+
+  @@index([status, publishedAt])
+  @@map("blogs")
+}
+
+model Testimonial {
+  id          String  @id @default(uuid()) @map("_id")
+  name        String
+  city        String
+  image       String
+  rating      Int
+  destination String
+  review      String
+  active      Boolean @default(true)
+  sortOrder   Int     @default(0) @map("sort_order")
+
+  @@map("testimonials")
+}
+
+model Faq {
+  id        String  @id @default(uuid()) @map("_id")
+  category  String
+  question  String
+  answer    String
+  sortOrder Int     @default(0) @map("sort_order")
+  active    Boolean @default(true)
+
+  @@map("faqs")
+}
+
+model NavigationItem {
+  id        String           @id @default(uuid()) @map("_id")
+  menu      String // header | footer
+  group     String? // footer column title
+  label     String
+  href      String
+  parentId  String?          @map("parent_id")
+  secondary Boolean          @default(false)
+  highlight Boolean          @default(false)
+  sortOrder Int              @default(0) @map("sort_order")
+  active    Boolean          @default(true)
+  parent    NavigationItem?  @relation("NavTree", fields: [parentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  children  NavigationItem[] @relation("NavTree")
+
+  @@index([menu, sortOrder])
+  @@map("navigation_items")
+}
+
+model NewsletterSubscriber {
+  id           String    @id @default(uuid()) @map("_id")
+  email        String    @unique
+  subscribedAt DateTime  @default(now()) @map("subscribed_at")
+  unsubscribedAt DateTime? @map("unsubscribed_at")
+
+  @@map("newsletter_subscribers")
+}
+
+model Favourite {
+  id String @id @default(uuid()) @map("_id")
+  userId    String   @map("user_id")
+  kind      String // package | property | destination
+  slug      String
+  /// Shown in the account without another lookup.
+  title     String?
+  image     String?
+  href      String?
+  createdAt DateTime @default(now()) @map("created_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, kind, slug])
+  @@map("favourites")
+}
+
+/* ================================= System ================================== */
+
+model Notification {
+  id        String    @id @default(uuid()) @map("_id")
+  userId    String    @map("user_id")
+  title     String
+  body      String
+  href      String?
+  readAt    DateTime? @map("read_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+model NotificationTemplate {
+  id        String  @id @default(uuid()) @map("_id")
+  event     String // booking.created, payment.captured, otp, ...
+  channel   String // email | sms | whatsapp
+  subject   String?
+  body      String
+  /// Provider-approved template name (required for WhatsApp business-initiated messages).
+  providerTemplate String? @map("provider_template")
+  active    Boolean @default(true)
+
+  @@unique([event, channel])
+  @@map("notification_templates")
+}
+
+model NotificationLog {
+  id          String    @id @default(uuid()) @map("_id")
+  event       String
+  channel     String
+  recipient   String
+  status      String    @default("QUEUED") // QUEUED | SENT | DELIVERED | FAILED | SKIPPED
+  attempts    Int       @default(0)
+  providerRef String?   @map("provider_ref")
+  error       String?
+  createdAt   DateTime  @default(now()) @map("created_at")
+  sentAt      DateTime? @map("sent_at")
+  nextAttemptAt DateTime? @map("next_attempt_at")
+  payload     Json?
+
+  @@index([status, createdAt])
+  @@map("notification_logs")
+}
+
+/// External provider configuration. Secrets live in environment variables, never here.
+model Integration {
+  id        String   @id @default(uuid()) @map("_id")
+  key       String   @unique // razorpay, payu, stripe, smtp, msg91, whatsapp-cloud, flight-supplier
+  enabled   Boolean  @default(false)
+  config    Json // non-secret settings, e.g. { "mode": "test" }
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("integrations")
+}
+
+model SystemSetting {
+  key       String   @id @map("_id")
+  value     Json
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("system_settings")
+}
+
+model AuditLog {
+  id        String   @id @default(uuid()) @map("_id")
+  actorId   String?  @map("actor_id")
+  action    String // e.g. "booking.cancel", "cms.page.update"
+  entity    String
+  entityId  String?  @map("entity_id")
+  before    Json?
+  after     Json?
+  ip        String?
+  createdAt DateTime @default(now()) @map("created_at")
+  actor     User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+model FeatureFlag {
+  key       String   @id @map("_id")
+  enabled   Boolean  @default(false)
+  note      String?
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("feature_flags")
+}
+
+/// Uploaded images for the CMS and inventory. `url` is public; files live in object storage.
+model MediaAsset {
+  id         String   @id @default(uuid()) @map("_id")
+  url        String   @unique
+  storageKey String   @unique @map("storage_key")
+  fileName   String   @map("file_name")
+  mimeType   String   @map("mime_type")
+  sizeBytes  Int      @map("size_bytes")
+  alt        String   @default("")
+  uploadedBy String?  @map("uploaded_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@map("media_assets")
+}

@@ -1,0 +1,10 @@
+# API server: never commit secrets, uploads or build output.
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+uploads/
+backups/
+*.log
+logs/
