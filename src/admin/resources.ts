@@ -99,7 +99,7 @@ export const resources: ResourceDef[] = [
       { name: "highlights", label: "Highlights", type: "tags" },
       { name: "image", label: "Cover image", type: "image", required: true },
       { name: "gallery", label: "Gallery", type: "images" },
-      { name: "startingPrice", label: "Holidays from (₹)", type: "number", integer: true, min: 0, required: true, list: true },
+      { name: "startingPrice", label: "Holidays from (₹)", type: "number", integer: true, min: 0, required: true, list: true, help: "Shown as \"From ₹…\" on the site. Enter 0 to hide it until you have a price." },
       { name: "latitude", label: "Latitude", type: "number", min: -90, max: 90, required: true },
       { name: "longitude", label: "Longitude", type: "number", min: -180, max: 180, required: true },
       { name: "featured", label: "Feature on homepage", type: "boolean", list: true },
